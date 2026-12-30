@@ -2,84 +2,93 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-"""
+
+
 class MultiHeadLatentAttention(nn.Module):
-    def __init__(self, d_in, d_out, context_length,  dropout, num_heads, qkv_bias=False, latent_dim=None):
+    """Simplified MLA: keys and values share one compressed (latent) cache.
+
+    Unlike DeepSeek's version, the query is not compressed and there is
+    no separate RoPE component.
+    """
+
+    def __init__(self, d_in, d_out, context_length, dropout,
+                 num_heads, qkv_bias=False, latent_dim=None):
         super().__init__()
         assert d_out % num_heads == 0, "d_out must be divisible by num_heads"
 
         self.d_out = d_out
         self.num_heads = num_heads
         self.head_dim = d_out // num_heads
+        self.context_length = context_length
         self.latent_dim = latent_dim if latent_dim is not None else max(16, d_out // 8)
 
-        self.W_query = nn.Linear(d_in, d_out, bias=False)
-        self.W_DKV = nn.Linear(d_in, self.latent_dim, bias=False)
-        self.W_UK = nn.Linear(self.latent_dim, d_out, bias=False)
-        self.W_UV = nn.Linear(self.latent_dim, d_out, bias=False)
+        self.W_query = nn.Linear(d_in, d_out, bias=qkv_bias)
+        self.W_DKV = nn.Linear(d_in, self.latent_dim, bias=qkv_bias)  # compress
+        self.W_UK = nn.Linear(self.latent_dim, d_out, bias=False)     # key up-projection
+        self.W_UV = nn.Linear(self.latent_dim, d_out, bias=False)     # value up-projection
         self.out_proj = nn.Linear(d_out, d_out, bias=False)
         self.dropout = nn.Dropout(dropout)
 
-        self.register_buffer("cache_c_kv", None, persistent=False)
+        self.register_buffer("cache_storage", None, persistent=False)
         self.ptr_current_pos = 0
 
     def reset_cache(self):
-        self.cache_c_kv = None
+        self.cache_storage = None
         self.ptr_current_pos = 0
 
+    def _update_cache(self, c_kv_new):
+        B, S, C = c_kv_new.shape
+        cache = self.cache_storage
+
+        if cache is None:
+            cache = c_kv_new.new_empty(B, self.context_length, C)
+            self.cache_storage = cache
+        elif (cache.shape[0] != B or cache.device != c_kv_new.device
+              or cache.dtype != c_kv_new.dtype):
+            raise ValueError("Batch size, device or dtype changed. Call reset_cache() first.")
+
+        start = self.ptr_current_pos
+        end = start + S
+        if end > self.context_length:
+            raise ValueError("KV cache exceeds context length.")
+
+        cache[:, start:end] = c_kv_new
+        self.ptr_current_pos = end
+        return cache[:, :end], start
+
     def forward(self, x, use_cache=False):
-        B, S, D = x.shape
+        B, S, _ = x.shape
         H, dh, C = self.num_heads, self.head_dim, self.latent_dim
 
-        c_kv_new = self.W_DKV(x)
-
+        c_kv = self.W_DKV(x)                                   # [B, S, C]
+        start = 0
         if use_cache:
-            if self.cache_c_kv is None:
-                c_kv = c_kv_new
-            else:
-                c_kv = torch.cat([self.cache_c_kv, c_kv_new], dim=1)
-            self.cache_c_kv = c_kv
-        else:
-            c_kv = c_kv_new
+            if torch.is_grad_enabled():
+                raise RuntimeError("KV caching requires torch.no_grad() or inference_mode().")
+            c_kv, start = self._update_cache(c_kv)
+        elif S > self.context_length:
+            raise ValueError("Input exceeds context length.")
+        T = c_kv.shape[1]
 
-        num_tokens_Q = S
-        num_tokens_K = c_kv.shape[1]
-        if use_cache:
-            q_pos = torch.arange(
-                self.ptr_current_pos,
-                self.ptr_current_pos + num_tokens_Q,
-                device=x.device,
-                dtype=torch.long,
-            )
-            self.ptr_current_pos += num_tokens_Q
-        else:
-            q_pos = torch.arange(num_tokens_Q, device=x.device, dtype=torch.long)
-            self.ptr_current_pos = 0
+        # Causal mask: a query cannot attend to later positions
+        q_pos = torch.arange(start, start + S, device=x.device)
+        k_pos = torch.arange(T, device=x.device)
+        mask = q_pos[:, None] < k_pos[None, :]                 # [S, T]
 
-        k_pos = torch.arange(num_tokens_K, device=x.device, dtype=torch.long)
-        mask_bool = q_pos.unsqueeze(-1) < k_pos.unsqueeze(0)
+        q = self.W_query(x).view(B, S, H, dh)
+        W_uk = self.W_UK.weight.view(H, dh, C)
+        W_uv = self.W_UV.weight.view(H, dh, C)
 
-        W_q_h = self.W_query.weight.view(H, dh, D)
-        W_uk_h = self.W_UK.weight.view(H, dh, C)
-        W_uv_h = self.W_UV.weight.view(H, dh, C)
-        W_o_h = self.out_proj.weight.view(D, H, dh)
+        q_latent = torch.einsum("bshk,hkc->bhsc", q, W_uk)     # [B, H, S, C]
+        kv = c_kv.unsqueeze(1)                                 # [B, 1, T, C]
 
-        head_outputs = []
-        for h in range(H):
-            W_qk_abs = W_q_h[h].T @ W_uk_h[h]
-            scores = (x @ W_qk_abs) @ c_kv.transpose(-2, -1)
-            scores.masked_fill_(mask_bool, -torch.inf)
+        scores = q_latent @ kv.transpose(-2, -1)               # [B, H, S, T]
+        scores = scores.masked_fill(mask, float("-inf"))
+        weights = self.dropout(F.softmax(scores / dh ** 0.5, dim=-1))
 
-            weights = F.softmax(scores / (dh ** 0.5), dim=-1)
-            weights = self.dropout(weights)
-
-            W_vo_abs = W_uv_h[h].T @ W_o_h[:, h, :].T
-            head_out = (weights @ c_kv) @ W_vo_abs
-            head_outputs.append(head_out)
-
-        return sum(head_outputs)
-
-"""
+        context = weights @ kv                                 # [B, H, S, C]
+        out = torch.einsum("bhsc,hkc->bshk", context, W_uv)
+        return self.out_proj(out.reshape(B, S, self.d_out))
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, d_in, d_out, context_length, dropout, num_heads, qkv_bias=False):

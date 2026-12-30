@@ -45,13 +45,13 @@ class FeedForward(nn.Module):
         return self.layers(x)
 
 
-from attention_mechanism import  MultiHeadAttention
+from attention_mechanism import  MultiHeadLatentAttention
 
 
 class TransformerBlock(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.att = MultiHeadAttention(
+        self.att = MultiHeadLatentAttention(
             d_in=cfg["emb_dim"],
             d_out=cfg["emb_dim"],
             context_length=cfg["context_length"],
@@ -60,13 +60,13 @@ class TransformerBlock(nn.Module):
             qkv_bias=cfg["qkv_bias"])
         self.ff = FeedForward(cfg)
         self.norm1 = LayerNorm(cfg['emb_dim'])
-        self.norm2 = LayerNorm(cfg['emb_dim'])
+        self.norm2 = LayerNorm(cfg['emb_dim']) 
         self.dropout = nn.Dropout(cfg['drop_rate'])
 
-    def forward(self, x):
+    def forward(self, x, use_cache=False):
         shortcut = x
         x = self.norm1(x)
-        x = self.att(x)
+        x = self.att(x, use_cache=use_cache)
         x = self.dropout(x)
         x = x + shortcut
 
@@ -97,16 +97,38 @@ class GPTModel(nn.Module):
         )  #maps emb dim to final vocabsize for probability softmax
 
 
-    def forward(self, input):
+    def forward(self, input, use_cache=False):
         batch_size, input_len = input.shape
+    
+        if use_cache:
+            start_pos = self.trf_blocks[0].att.ptr_current_pos
+        else:
+            start_pos = 0
+    
         tok_embeds = self.tok_emb(input)
-        pos_embeds = self.pos_emb(torch.arange(input_len, device=input.device))
+    
+        pos = torch.arange(
+            start_pos,
+            start_pos + input_len,
+            device=input.device
+        )
+    
+        pos_embeds = self.pos_emb(pos)
+    
         x = tok_embeds + pos_embeds
-        x= self.drop_emb(x)
-        x= self.trf_blocks(x)
+        x = self.drop_emb(x)
+    
+        for block in self.trf_blocks:
+            x = block(x, use_cache=use_cache)
+    
         x = self.norm(x)
         logits = self.out_head(x)
+    
         return logits
+
+    def reset_kv_cache(self):
+        for blk in self.trf_blocks:
+            blk.att.reset_cache()
 
 
 import tiktoken
@@ -132,35 +154,50 @@ def ids_to_text(token_ids, tokenizer=tokenizer):
     return decoded
 
 
-def generate_text(model, ids, max_new_tokens, context_size, topK=None, temp=0.0):
+def generate_text(model, ids, max_new_tokens, context_size,use_cache=True, topK=None, temp=0.0):
 
-    for _ in range(max_new_tokens):
-        ids_cond = ids[:,-context_size:]
 
-        with torch.no_grad():
-            logits = model(ids_cond)
 
-        logits = logits[:, -1, :]
+    model.eval()
+    model_limit = model.pos_emb.num_embeddings
+    ctx_len = min(context_size or model_limit, model_limit)
 
+    def sample_next(logits):
         if topK is not None:
             top_logits, _ = torch.topk(logits, topK)
-        
-            new_logits = torch.where(
+            logits = torch.where(
                 logits < top_logits[:, -1],
                 torch.tensor(float('-inf'), device=logits.device),
                 logits
             )
-        
-            logits = new_logits
-
         if temp > 0.00:
-            logits = logits/temp
+            logits = logits / temp
             probas = torch.softmax(logits, dim=-1)
-            ids_next = torch.multinomial(probas, num_samples=1)
-        else: 
-            ids_next = torch.argmax(logits, dim=-1, keepdim=True)
-        
-        ids = torch.cat((ids, ids_next), dim=-1)
+            return torch.multinomial(probas, num_samples=1)
+        return torch.argmax(logits, dim=-1, keepdim=True)
+
+    with torch.no_grad():
+        if use_cache:
+            model.reset_kv_cache()
+            logits = model(ids[:, -ctx_len:], use_cache=True)
+
+            for step in range(max_new_tokens):
+                next_ids = sample_next(logits[:, -1, :])
+                ids = torch.cat((ids, next_ids), dim=-1)
+
+                if step + 1 < max_new_tokens:
+                    if model.trf_blocks[0].att.ptr_current_pos < ctx_len:
+                        logits = model(next_ids, use_cache=True)
+                    else:
+                        # Cache is full: rebuild it from the sliding context window.
+                        model.reset_kv_cache()
+                        logits = model(ids[:, -ctx_len:], use_cache=True)
+        else:
+            for _ in range(max_new_tokens):
+                logits = model(ids[:, -ctx_len:])
+                next_ids = sample_next(logits[:, -1, :])
+                ids = torch.cat((ids, next_ids), dim=-1)
+
     return ids
 
 
@@ -217,7 +254,7 @@ def train_model_simple(model, train_loader, val_loader,optimizer, device, num_ep
                 train_losses.append(train_loss)
                 val_losses.append(val_loss)
                 track_tokens_seen.append(tokens_seen)
-                print(f"Ep {epoch+1} (Step {global_step:06d}): "
+                print(f"Ep {epoch+1} (Step {global_step}): "
                       f"Train loss {train_loss:.3f}, Val loss {val_loss:.3f}")
 
         generate_and_print_sample(
@@ -244,8 +281,6 @@ def generate_and_print_sample(model, tokenizer, device, start_context):
         decoded_text = ids_to_text(token_ids, tokenizer)
         print(decoded_text.replace('\n', " "))
     model.train()
-        
-device
 
 
 model_configs = {
@@ -463,7 +498,7 @@ if __name__ == "__main__":
 
     model_v1 = GPTModel(GPT_CONFIG_124M)
 
-    model_v1.load_state_dict(torch.load("model.pth", map_location = device))
+    model_v1.load_state_dict(torch.load("model_v1.pth", map_location = device))
 
 
     from gpt_download import download_and_load_gpt2

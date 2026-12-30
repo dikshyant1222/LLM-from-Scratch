@@ -6,3 +6,13 @@ __pycache__/
 *.pth
 *.pt
 *.ckpt
+*.safetensors
+.claude/settings.local.json
+gpt2/
+TinyLlama-1.1B/
+classficiation_model.ipynb
+sms_spam_collection/
+sms_spam_collection.zip
+train.csv
+validation.csv
+test.csv
